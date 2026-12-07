@@ -151,6 +151,23 @@ class Player(BaseModel):
     z: float | None = None
     """玩家坐标 Z 轴。"""
 
+
+class PlayerSummary(BaseModel):
+    """玩家摘要，只含识别一个玩家所需的最小信息。
+
+    `Bot.get_player_list` 返回的就是这个模型。列表接口刻意**不下发** IP、
+    坐标、血量、OP 状态等字段：这些数据会把响应体积乘以在线人数，
+    也扩大了敏感信息的暴露面。需要完整信息时，请对目标单独调用
+    `Bot.get_player`。
+    """
+
+    nickname: str
+    """玩家昵称。"""
+
+    uuid: UUID | None = None
+    """玩家 UUID。"""
+
+
 class StatusServerVersion(BaseModel):
     """服务器列表 Ping 的版本信息。"""
 
@@ -279,6 +296,7 @@ class Status(BaseModel):
     memory_information: StatusMemoryInformation
     """内存状态信息。"""
 
+
 class PrivateMessageResult(BaseModel):
     """私聊消息发送结果。"""
 
@@ -287,6 +305,7 @@ class PrivateMessageResult(BaseModel):
 
     message: str
     """发送结果消息。"""
+
 
 class Color(str, Enum):
     black = "black"

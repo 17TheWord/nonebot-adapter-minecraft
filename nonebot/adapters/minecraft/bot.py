@@ -10,7 +10,7 @@ from nonebot.typing import overrides
 from .event import Event, PlayerChatEvent
 from .exception import ActionFailed
 from .message import Message, MessageSegment
-from .models import PrivateMessageResult, Status
+from .models import Player, PlayerSummary, PrivateMessageResult, Status
 from .utils import api, log
 
 if TYPE_CHECKING:
@@ -197,3 +197,54 @@ class Bot(BaseBot):
         """
         data = await self.adapter.send_websocket_message(self.self_id, "get_status", None)
         return type_validate_python(Status, data)
+
+    @api
+    async def get_player(
+        self,
+        nickname: str | None = None,
+        uuid: str | None = None,
+    ) -> Player:
+        """查询单个**在线**玩家。
+
+        需要 core 0.7.1 及以上版本；更低版本会返回「未知 API」的 404。
+
+        Args:
+            nickname: 玩家昵称，与 uuid 至少提供一个；去除首尾空白后判空。
+            uuid: 玩家 UUID，同时提供时优先于 nickname。
+
+        Returns:
+            玩家信息。
+
+        Raises:
+            ActionFailed: 参数缺失、玩家不在线，或服务端返回其它错误。
+                需要「是否在线」的判断时，请自行捕获该异常。
+
+        Note:
+            返回值含 `address`（玩家 IP）、坐标等字段，转发到群聊前请勿整包输出。
+        """
+        normalized = nickname.strip() if nickname else None
+        if not normalized and not uuid:
+            raise ActionFailed(message="At least one of uuid or nickname must be provided.")
+
+        data = await self.adapter.send_websocket_message(
+            self.self_id,
+            "get_player",
+            {"uuid": uuid, "nickname": normalized or None},
+        )
+        return type_validate_python(Player, data)
+
+    @api
+    async def get_player_list(self) -> list[PlayerSummary]:
+        """获取全部**在线**玩家。
+
+        需要 core 0.7.1 及以上版本。没有在线玩家时返回空列表，而不是 None。
+
+        Returns:
+            在线玩家摘要列表，元素只含 nickname 与 uuid。
+
+        Note:
+            列表刻意不返回 IP、坐标、血量等字段。需要完整信息时，
+            请对目标单独调用 `get_player`。
+        """
+        data = await self.adapter.send_websocket_message(self.self_id, "get_player_list", None)
+        return [type_validate_python(PlayerSummary, item) for item in (data or [])]
