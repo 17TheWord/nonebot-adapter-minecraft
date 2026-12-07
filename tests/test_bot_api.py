@@ -5,7 +5,7 @@ from fakes import FakeWebSocket
 import nonebot
 from nonebot.adapters.minecraft import Adapter, Bot, Message, MessageSegment
 from nonebot.adapters.minecraft.exception import ActionFailed, ApiNotAvailable, NetworkError
-from nonebot.adapters.minecraft.models import PrivateMessageResult, Status
+from nonebot.adapters.minecraft.models import Player, PlayerSummary, PrivateMessageResult, Status
 from nonebot.adapters.minecraft.store import ResultStore
 from nonebug import App
 import pytest
@@ -75,10 +75,49 @@ PRIVATE_MESSAGE_RESULT_DATA = {
 }
 
 
+PLAYER_DATA = {
+    "nickname": "17TheWord",
+    "uuid": "12345678-1234-5678-1234-567812345678",
+    "is_op": True,
+    "address": "127.0.0.1",
+    "health": 20.0,
+    "max_health": 20.0,
+    "experience_level": 1,
+    "experience_progress": 0.5,
+    "total_experience": 10,
+    "walk_speed": 0.1,
+    "x": 1.0,
+    "y": 64.0,
+    "z": 2.0,
+}
+
+PLAYER_LIST_DATA = [
+    {
+        "nickname": "17TheWord",
+        "uuid": "12345678-1234-5678-1234-567812345678",
+    },
+    {
+        "nickname": "Steve",
+        "uuid": "87654321-4321-8765-4321-876543218765",
+    },
+]
+
+PLAYER_NOT_FOUND = {
+    "api": "get_player",
+    "code": 404,
+    "post_type": "response",
+    "status": "FAILED",
+    "message": "Target player not found.",
+    "data": None,
+}
+
+
 class FakeAdapter:
     def __init__(self):
         self.calls = []
         self.status = STATUS_DATA
+        self.get_player_result = PLAYER_DATA
+        self.get_player_list_result = PLAYER_LIST_DATA
 
     async def send_websocket_message(self, bot_id, api, data=None):
         self.calls.append((bot_id, api, data))
@@ -88,6 +127,13 @@ class FakeAdapter:
             return self.status
         if api == "send_private_msg":
             return PRIVATE_MESSAGE_RESULT_DATA
+        if api == "get_player":
+            result = self.get_player_result
+            if isinstance(result, dict) and result.get("status") == "FAILED":
+                raise ActionFailed(**result)
+            return result
+        if api == "get_player_list":
+            return self.get_player_list_result
         return None
 
 
@@ -410,3 +456,82 @@ async def test_send_websocket_message_timeout(monkeypatch):
         "echo": payload["echo"],
     }
     assert payload["echo"].isdecimal()
+
+
+@pytest.mark.asyncio
+async def test_get_player_by_nickname_serializes_payload_and_returns_player():
+    bot = make_bot()
+
+    player = await Bot.get_player(bot, nickname="17TheWord")
+
+    assert isinstance(player, Player)
+    assert player.nickname == "17TheWord"
+    assert str(player.uuid) == "12345678-1234-5678-1234-567812345678"
+    assert player.health == 20.0
+    assert bot.adapter.calls == [
+        ("Server", "get_player", {"uuid": None, "nickname": "17TheWord"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_player_trims_nickname_and_prefers_uuid():
+    bot = make_bot()
+
+    await Bot.get_player(
+        bot,
+        nickname="  17TheWord  ",
+        uuid="12345678-1234-5678-1234-567812345678",
+    )
+
+    assert bot.adapter.calls == [
+        (
+            "Server",
+            "get_player",
+            {"uuid": "12345678-1234-5678-1234-567812345678", "nickname": "17TheWord"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nickname", [None, "", "   "])
+async def test_get_player_requires_nickname_or_uuid(nickname):
+    bot = make_bot()
+
+    with pytest.raises(ActionFailed) as exc_info:
+        await Bot.get_player(bot, nickname=nickname)
+
+    assert "At least one of uuid or nickname" in exc_info.value.message
+    assert bot.adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_get_player_raises_when_player_offline():
+    bot = make_bot()
+    bot.adapter.get_player_result = PLAYER_NOT_FOUND
+
+    with pytest.raises(ActionFailed) as exc_info:
+        await Bot.get_player(bot, nickname="Nobody")
+
+    assert exc_info.value.info["code"] == 404
+    assert exc_info.value.message == "Target player not found."
+
+
+@pytest.mark.asyncio
+async def test_get_player_list_returns_summaries():
+    bot = make_bot()
+
+    players = await Bot.get_player_list(bot)
+
+    assert all(isinstance(player, PlayerSummary) for player in players)
+    assert [player.nickname for player in players] == ["17TheWord", "Steve"]
+    assert str(players[0].uuid) == "12345678-1234-5678-1234-567812345678"
+    assert bot.adapter.calls == [("Server", "get_player_list", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [[], None])
+async def test_get_player_list_empty_payload_returns_empty_list(payload):
+    bot = make_bot()
+    bot.adapter.get_player_list_result = payload
+
+    assert await Bot.get_player_list(bot) == []
