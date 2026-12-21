@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from nonebot.adapters import Event as BaseEvent
 from nonebot.compat import PYDANTIC_V2, ConfigDict, model_dump
@@ -7,6 +7,7 @@ from nonebot.utils import escape_tag
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
+from .compat import model_validator
 from .message import Message
 from .models import Player
 
@@ -69,6 +70,17 @@ class Translate(BaseModel):
 
     text: str | None = None
     """翻译文本内容"""
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_args(cls, values: Any) -> Any:
+        if not isinstance(values, dict) or not isinstance(values.get("args"), list):
+            return values
+
+        # 旧版 DeathModel 的参数是字符串，统一转换为当前 Translate 结构。
+        values = dict(values)
+        values["args"] = [{"text": arg} if isinstance(arg, str) else arg for arg in values["args"]]
+        return values
 
 
 # Message Events

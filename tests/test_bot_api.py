@@ -363,6 +363,47 @@ async def test_call_api_raises_api_not_available(app: App):
 
 
 @pytest.mark.asyncio
+async def test_send_websocket_message_accepts_immediate_response(app: App):
+    adapter = nonebot.get_adapter(Adapter)
+
+    class ImmediateResponseWebSocket(FakeWebSocket):
+        async def send(self, data):
+            await super().send(data)
+            echo = json.loads(data)["echo"]
+            adapter._result_store.add_result(
+                {"echo": echo, "status": "OK", "data": "pong"},
+                "Server",
+            )
+
+    adapter.connections["Server"] = ImmediateResponseWebSocket()  # type: ignore[assignment]
+    try:
+        result = await adapter.send_websocket_message("Server", "send_msg", {"_timeout": 0.01})
+    finally:
+        adapter.connections.pop("Server", None)
+
+    assert result == "pong"
+    assert not adapter._result_store._futures
+
+
+@pytest.mark.asyncio
+async def test_send_websocket_message_wraps_send_failure(app: App):
+    adapter = nonebot.get_adapter(Adapter)
+
+    class SendFailureWebSocket(FakeWebSocket):
+        async def send(self, data):
+            raise RuntimeError("send failed")
+
+    adapter.connections["Server"] = SendFailureWebSocket()  # type: ignore[assignment]
+    try:
+        with pytest.raises(NetworkError, match="WebSocket call api send_msg failed"):
+            await adapter.send_websocket_message("Server", "send_msg", None)
+    finally:
+        adapter.connections.pop("Server", None)
+
+    assert not adapter._result_store._futures
+
+
+@pytest.mark.asyncio
 async def test_send_websocket_message_requires_connection():
     adapter = nonebot.get_adapter(Adapter)
 
@@ -380,7 +421,8 @@ async def test_send_websocket_message_raises_action_failed(app: App):
         await asyncio.sleep(0)
         echo = json.loads(websocket.messages[0])["echo"]
         adapter._result_store.add_result(
-            {"echo": echo, "status": "FAILED", "message": "bad request", "reason": "invalid"}
+            {"echo": echo, "status": "FAILED", "message": "bad request", "reason": "invalid"},
+            "Server",
         )
 
     asyncio.create_task(add_failed_result())
@@ -418,7 +460,8 @@ async def test_send_websocket_message_sends_null_data_for_get_status(app: App):
                 "message": "success",
                 "data": status,
                 "echo": echo,
-            }
+            },
+            "Server",
         )
 
     asyncio.create_task(add_status_result())
@@ -441,7 +484,7 @@ async def test_send_websocket_message_timeout(monkeypatch):
     websocket = FakeWebSocket()
     adapter.connections["Server"] = websocket  # type: ignore[assignment]
 
-    async def fake_fetch(self, seq, timeout):
+    async def fake_fetch(self, bot_id, seq, timeout):
         raise asyncio.TimeoutError
 
     monkeypatch.setattr(ResultStore, "fetch", fake_fetch)

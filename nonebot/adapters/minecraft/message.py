@@ -28,7 +28,10 @@ class MessageSegment(BaseMessageSegment["Message"]):
         data = self.data.copy()
 
         if type_ == "text":
-            return data["text"]
+            if "text" in data:
+                return str(data["text"])
+            if not data:
+                return ""
 
         params = ",".join([f"{k}={v!s}" for k, v in data.items() if v is not None])
         return "{msg_type=" + f"{type_}{',' if params else ''}{params}" + "}"

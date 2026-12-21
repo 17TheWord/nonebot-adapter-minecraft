@@ -411,4 +411,6 @@ class Component(BaseModel):
 
 
 if not PYDANTIC_V2:
+    HoverEvent.update_forward_refs()
+    HoverShowEntity.update_forward_refs()
     Component.update_forward_refs()

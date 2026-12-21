@@ -24,6 +24,9 @@ def _check_nickname(bot: "Bot", event: PlayerChatEvent) -> None:
         bot: Bot 对象
         event: PlayerChatEvent 对象
     """
+    if not event.message:
+        return
+
     first_msg_seg = event.message[0]
     if first_msg_seg.type != "text":
         return
@@ -34,7 +37,9 @@ def _check_nickname(bot: "Bot", event: PlayerChatEvent) -> None:
 
     # check if the user is calling me with my nickname
     nickname_regex = "|".join(nicknames)
-    first_text = first_msg_seg.data["text"]
+    first_text = first_msg_seg.data.get("text")
+    if not first_text:
+        return
     if m := re.search(rf"^({nickname_regex})([\s,，]*|$)", first_text, re.IGNORECASE):
         log("DEBUG", f"User is calling me {m[1]}")
         event.to_me = True
