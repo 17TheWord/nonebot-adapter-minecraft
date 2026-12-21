@@ -62,6 +62,7 @@ class Adapter(BaseAdapter):
         self.minecraft_config: Config = get_plugin_config(Config)
         self.connections: dict[str, WebSocket] = {}
         self.tasks: set[asyncio.Task] = set()
+        self._connecting: set[str] = set()
         self._setup()
 
     @classmethod
@@ -93,6 +94,8 @@ class Adapter(BaseAdapter):
             for url in self.minecraft_config.minecraft_ws_urls[server_name]:
                 try:
                     ws_url = URL(url)
+                    if ws_url.host is None:
+                        raise ValueError("WebSocket URL must include a host")
                     task = asyncio.create_task(self._forward_ws(server_name, ws_url))
                     task.add_done_callback(self.tasks.discard)
                     self.tasks.add(task)
@@ -114,38 +117,66 @@ class Adapter(BaseAdapter):
             return_exceptions=True,
         )
 
+    def _cleanup_bot(self, bot: Bot) -> None:
+        self.connections.pop(bot.self_id, None)
+        if self.bots.get(bot.self_id) is bot:
+            with contextlib.suppress(Exception):
+                self.bot_disconnect(bot)
+
     async def _forward_ws(self, server_name: str, url: URL) -> None:
-        assert url.host is not None
         headers = {
             "x-self-name": quote_plus(server_name),
             "x-client-origin": "nonebot",
         }
         if self.minecraft_config.minecraft_access_token:
             headers["Authorization"] = f"Bearer {self.minecraft_config.minecraft_access_token}"
-        request = Request("GET", url, headers=headers, timeout=30.0)
-
-        bot: Bot | None = None
 
         while True:
+            if server_name in self.bots or server_name in self._connecting:
+                log(
+                    "WARNING",
+                    f"There's already a bot {escape_tag(server_name)}, "
+                    f"forward connection to {escape_tag(str(url))} will retry",
+                )
+                await asyncio.sleep(RECONNECT_INTERVAL)
+                continue
+
+            # 与入站握手共用预留集合，避免并发连接覆盖同一 Bot。
+            self._connecting.add(server_name)
+            bot: Bot | None = None
             try:
+                request = Request("GET", url, headers=headers, timeout=30.0)
                 async with self.websocket(request) as ws:
                     log(
                         "DEBUG",
                         f"WebSocket Connection to {escape_tag(str(url))} established",
                     )
-                    if not bot:
+                    try:
                         bot = Bot(self, server_name)
                         self.bot_connect(bot)
                         self.connections[server_name] = ws
-                        log(
-                            "INFO",
-                            f"<y>Bot {escape_tag(server_name)}</y> connected",
-                        )
+                    except Exception:
+                        if bot is not None:
+                            self._cleanup_bot(bot)
+                        raise
+                    finally:
+                        self._connecting.discard(server_name)
+                    log(
+                        "INFO",
+                        f"<y>Bot {escape_tag(server_name)}</y> connected",
+                    )
                     try:
                         while True:
                             data = await ws.receive()
-                            json_data = json.loads(data)
-                            event = self.json_to_event(json_data)
+                            try:
+                                json_data = json.loads(data)
+                            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                                log(
+                                    "WARNING",
+                                    f"Ignoring invalid JSON from {escape_tag(server_name)}: {e}",
+                                )
+                                continue
+                            event = self.json_to_event(json_data, server_name)
                             if not event:
                                 continue
                             task = asyncio.create_task(bot.handle_event(event))
@@ -169,9 +200,8 @@ class Adapter(BaseAdapter):
                             e,
                         )
                     finally:
-                        if bot:
-                            self.connections.pop(bot.self_id, None)
-                            self.bot_disconnect(bot)
+                        if bot is not None:
+                            self._cleanup_bot(bot)
                             bot = None
 
             except Exception as e:
@@ -181,6 +211,8 @@ class Adapter(BaseAdapter):
                     f"{escape_tag(str(url))}. Trying to reconnect...</bg #f8bbd0></r>",
                     e,
                 )
+            finally:
+                self._connecting.discard(server_name)
 
             await asyncio.sleep(RECONNECT_INTERVAL)
 
@@ -192,11 +224,17 @@ class Adapter(BaseAdapter):
         if isinstance(data, dict) and data.get("_timeout") is not None:
             timeout = cast(float, data["_timeout"])
         json_data = json.dumps({"api": api, "data": data, "echo": str(seq)}, cls=DataclassEncoder)
-        await websocket.send(json_data)
+        self._result_store.register(bot_id, seq)
         try:
-            return handle_api_result(await self._result_store.fetch(seq, timeout))
+            try:
+                await websocket.send(json_data)
+            except Exception as e:
+                raise NetworkError(f"WebSocket call api {api} failed") from e
+            return handle_api_result(await self._result_store.fetch(bot_id, seq, timeout))
         except asyncio.TimeoutError:
             raise NetworkError(f"WebSocket call api {api} timeout") from None
+        finally:
+            self._result_store.discard(bot_id, seq)
 
     @overrides(BaseAdapter)
     async def _call_api(self, bot: Bot, api: str, **data: Any) -> Any:
@@ -219,7 +257,7 @@ class Adapter(BaseAdapter):
 
         self_id = unquote_plus(ori_self_id)
 
-        if self_id in self.bots:
+        if self_id in self.bots or self_id in self._connecting:
             log("WARNING", f"There's already a bot {self_id}, ignored")
             await websocket.close(1008, "Duplicate X-Self-Name")
             return
@@ -235,18 +273,36 @@ class Adapter(BaseAdapter):
                 await websocket.close(1008, "Invalid Authorization Header")
                 return
 
-        await websocket.accept()
+        # 在任何 await 之前预留 ID，避免并发握手同时通过重复检查。
+        self._connecting.add(self_id)
+        bot: Bot | None = None
+        try:
+            bot = Bot(self, self_id)
+            await websocket.accept()
+            self.connections[self_id] = websocket
+            self.bot_connect(bot)
+        except Exception as e:
+            self.connections.pop(self_id, None)
+            if bot is not None:
+                self._cleanup_bot(bot)
+            with contextlib.suppress(Exception):
+                await websocket.close(1008, "Bot connection setup failed")
+            log("ERROR", f"Failed to set up WebSocket for bot {escape_tag(self_id)}", e)
+            raise
+        finally:
+            self._connecting.discard(self_id)
 
-        bot = Bot(self, self_id)
-        self.connections[self_id] = websocket
-        self.bot_connect(bot)
-
+        assert bot is not None
         log("INFO", f"<y>Bot {escape_tag(self_id)}</y> connected")
 
         try:
             while True:
                 data = await websocket.receive()
-                json_data = json.loads(data)
+                try:
+                    json_data = json.loads(data)
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    log("WARNING", f"Ignoring invalid JSON from {escape_tag(self_id)}: {e}")
+                    continue
                 if event := self.json_to_event(json_data, self_id):
                     task = asyncio.create_task(bot.handle_event(event))
                     task.add_done_callback(self.tasks.discard)
@@ -297,7 +353,10 @@ class Adapter(BaseAdapter):
             return None
 
         if json_data.get("post_type") == "response":
-            cls._result_store.add_result(json_data)
+            if self_id is None:
+                log("WARNING", "Ignoring API response without a bot id")
+                return
+            cls._result_store.add_result(json_data, self_id)
             return
 
         try:
@@ -307,9 +366,19 @@ class Adapter(BaseAdapter):
                     break
                 except Exception as e:
                     log("DEBUG", "Event Parser Error", e)
+                    if cls.event_models.is_model_for_event(model, json_data):
+                        log("WARNING", f"Discarding malformed event from {escape_tag(self_id or 'unknown')}")
+                        return None
             else:
                 event = type_validate_python(Event, json_data)
 
+            if self_id is not None and event.server_name != self_id:
+                log(
+                    "WARNING",
+                    f"Discarding event from {escape_tag(self_id)} "
+                    f"with mismatched server_name {escape_tag(event.server_name)}",
+                )
+                return None
             return event
         except Exception as e:
             log(

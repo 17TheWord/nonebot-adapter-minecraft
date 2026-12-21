@@ -41,6 +41,12 @@ class Collator(Generic[E]):
         key = self._key_from_dict(data)
         return [model.value for model in self.tree.prefixes(key)][::-1]
 
+    def is_model_for_event(self, model: type[E], data: dict[str, Any]) -> bool:
+        field = self._get_model_field(model, "event_name")
+        if field is None or not origin_is_literal(get_origin(field.annotation)):
+            return False
+        return data.get("event_name") in all_literal_values(field.annotation)
+
     def _refresh_tree(self):
         self.tree.clear()
         for model in self.models:

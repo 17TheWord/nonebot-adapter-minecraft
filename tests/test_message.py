@@ -19,6 +19,13 @@ async def test_message_escape():
     assert "test" + MessageSegment.text("test") == Message([MessageSegment.text("test"), MessageSegment.text("test")])
 
 
+def test_message_segment_without_plain_text_is_stringifiable():
+    segment = MessageSegment.text(translate="chat.type.text", with_=["Alice"])
+
+    assert "translate=chat.type.text" in str(segment)
+    assert str(MessageSegment.text()) == ""
+
+
 def test_message_segment_text_serializes_hover_event_value_compat():
     segment = MessageSegment.text("hover", hover_event=HoverEvent(action="show_text", contents="tooltip"))
 
