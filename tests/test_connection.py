@@ -112,6 +112,7 @@ async def test_ws_server_cleans_up_when_bot_registration_fails(app: App, monkeyp
     websocket = FakeWebSocket(headers)
 
     def fail_connect(bot):
+        adapter.bots[bot.self_id] = bot
         raise RuntimeError("registration failed")
 
     monkeypatch.setattr(adapter, "bot_connect", fail_connect)
@@ -148,6 +149,49 @@ async def test_ws_server_skips_invalid_json_frame(app: App):
 
 
 @pytest.mark.asyncio
+async def test_ws_server_skips_invalid_utf8_frame(app: App):
+    adapter = nonebot.get_adapter(Adapter)
+    headers = {"x-self-name": quote_plus("Server"), "Authorization": "Bearer test_access_token"}
+    websocket = FakeWebSocket(headers, [b"\xff"])
+    adapter._result_store.register("Server", 1)
+    future = adapter._result_store._futures[("Server", 1)]
+    websocket.messages.append(json.dumps({"post_type": "response", "echo": "1", "status": "OK", "data": "result"}))
+
+    try:
+        await adapter._handle_ws(websocket)  # type: ignore[arg-type]
+    finally:
+        adapter._result_store.discard("Server", 1)
+
+    assert future.result()["data"] == "result"
+    assert websocket.accepted is True
+    assert websocket.close_code == 1000
+    assert "Server" not in adapter.connections
+    assert "Server" not in adapter.bots
+
+
+@pytest.mark.asyncio
+async def test_ws_server_releases_reservation_when_bot_creation_fails(app: App, monkeypatch):
+    import nonebot.adapters.minecraft.adapter as adapter_module
+
+    adapter = nonebot.get_adapter(Adapter)
+    headers = {"x-self-name": quote_plus("Server"), "Authorization": "Bearer test_access_token"}
+    websocket = FakeWebSocket(headers)
+
+    def fail_bot(*args, **kwargs):
+        raise RuntimeError("bot init failed")
+
+    monkeypatch.setattr(adapter_module, "Bot", fail_bot)
+
+    with pytest.raises(RuntimeError, match="bot init failed"):
+        await adapter._handle_ws(websocket)  # type: ignore[arg-type]
+
+    assert "Server" not in adapter._connecting
+    assert "Server" not in adapter.bots
+    assert "Server" not in adapter.connections
+    assert websocket.close_reason == "Bot connection setup failed"
+
+
+@pytest.mark.asyncio
 async def test_ws_server_stores_response_payload_without_event_task(app: App):
     adapter = nonebot.get_adapter(Adapter)
     headers = {"x-self-name": quote_plus("Server"), "Authorization": "Bearer test_access_token"}
@@ -180,6 +224,7 @@ async def test_forward_ws_tracks_event_task(app: App, monkeypatch):
     websocket = FakeWebSocket(
         headers,
         [
+            b"\xff",
             "invalid json",
             json.dumps(
                 {
@@ -243,6 +288,8 @@ async def test_forward_ws_cleans_up_when_bot_registration_fails(app: App, monkey
         return FakeWebSocketContext(websocket)
 
     def fail_connect(bot):
+        adapter.bots[bot.self_id] = bot
+        adapter.connections[bot.self_id] = websocket
         raise RuntimeError("registration failed")
 
     async def stop_after_reconnect(interval):
@@ -255,6 +302,43 @@ async def test_forward_ws_cleans_up_when_bot_registration_fails(app: App, monkey
     with pytest.raises(asyncio.CancelledError):
         await adapter._forward_ws("Server", URL("ws://minecraft/ws"))
 
+    assert "Server" not in adapter.connections
+    assert "Server" not in adapter.bots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["connected", "connecting"])
+async def test_forward_ws_skips_when_server_name_in_use(app: App, monkeypatch, state: str):
+    adapter = nonebot.get_adapter(Adapter)
+    websocket_called = False
+    connected_bot: Bot | None = None
+
+    if state == "connected":
+        connected_bot = Bot(adapter, "Server")
+        adapter.bot_connect(connected_bot)
+    else:
+        adapter._connecting.add("Server")
+
+    def fake_websocket(request):
+        nonlocal websocket_called
+        websocket_called = True
+        return FakeWebSocketContext(FakeWebSocket())
+
+    async def stop_after_reconnect(interval):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(adapter, "websocket", fake_websocket)
+    monkeypatch.setattr(asyncio, "sleep", stop_after_reconnect)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await adapter._forward_ws("Server", URL("ws://minecraft/ws"))
+    finally:
+        adapter._connecting.discard("Server")
+        if connected_bot is not None:
+            adapter.bot_disconnect(connected_bot)
+
+    assert websocket_called is False
     assert "Server" not in adapter.connections
     assert "Server" not in adapter.bots
 

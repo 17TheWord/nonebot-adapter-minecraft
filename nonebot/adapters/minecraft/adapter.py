@@ -117,6 +117,12 @@ class Adapter(BaseAdapter):
             return_exceptions=True,
         )
 
+    def _cleanup_bot(self, bot: Bot) -> None:
+        self.connections.pop(bot.self_id, None)
+        if self.bots.get(bot.self_id) is bot:
+            with contextlib.suppress(Exception):
+                self.bot_disconnect(bot)
+
     async def _forward_ws(self, server_name: str, url: URL) -> None:
         headers = {
             "x-self-name": quote_plus(server_name),
@@ -125,9 +131,19 @@ class Adapter(BaseAdapter):
         if self.minecraft_config.minecraft_access_token:
             headers["Authorization"] = f"Bearer {self.minecraft_config.minecraft_access_token}"
 
-        bot: Bot | None = None
-
         while True:
+            if server_name in self.bots or server_name in self._connecting:
+                log(
+                    "WARNING",
+                    f"There's already a bot {escape_tag(server_name)}, "
+                    f"forward connection to {escape_tag(str(url))} will retry",
+                )
+                await asyncio.sleep(RECONNECT_INTERVAL)
+                continue
+
+            # 与入站握手共用预留集合，避免并发连接覆盖同一 Bot。
+            self._connecting.add(server_name)
+            bot: Bot | None = None
             try:
                 request = Request("GET", url, headers=headers, timeout=30.0)
                 async with self.websocket(request) as ws:
@@ -135,21 +151,26 @@ class Adapter(BaseAdapter):
                         "DEBUG",
                         f"WebSocket Connection to {escape_tag(str(url))} established",
                     )
-                    if not bot:
-                        new_bot = Bot(self, server_name)
-                        self.bot_connect(new_bot)
-                        bot = new_bot
+                    try:
+                        bot = Bot(self, server_name)
+                        self.bot_connect(bot)
                         self.connections[server_name] = ws
-                        log(
-                            "INFO",
-                            f"<y>Bot {escape_tag(server_name)}</y> connected",
-                        )
+                    except Exception:
+                        if bot is not None:
+                            self._cleanup_bot(bot)
+                        raise
+                    finally:
+                        self._connecting.discard(server_name)
+                    log(
+                        "INFO",
+                        f"<y>Bot {escape_tag(server_name)}</y> connected",
+                    )
                     try:
                         while True:
                             data = await ws.receive()
                             try:
                                 json_data = json.loads(data)
-                            except json.JSONDecodeError as e:
+                            except (json.JSONDecodeError, UnicodeDecodeError) as e:
                                 log(
                                     "WARNING",
                                     f"Ignoring invalid JSON from {escape_tag(server_name)}: {e}",
@@ -179,9 +200,8 @@ class Adapter(BaseAdapter):
                             e,
                         )
                     finally:
-                        if bot:
-                            self.connections.pop(bot.self_id, None)
-                            self.bot_disconnect(bot)
+                        if bot is not None:
+                            self._cleanup_bot(bot)
                             bot = None
 
             except Exception as e:
@@ -191,6 +211,8 @@ class Adapter(BaseAdapter):
                     f"{escape_tag(str(url))}. Trying to reconnect...</bg #f8bbd0></r>",
                     e,
                 )
+            finally:
+                self._connecting.discard(server_name)
 
             await asyncio.sleep(RECONNECT_INTERVAL)
 
@@ -253,13 +275,16 @@ class Adapter(BaseAdapter):
 
         # 在任何 await 之前预留 ID，避免并发握手同时通过重复检查。
         self._connecting.add(self_id)
-        bot = Bot(self, self_id)
+        bot: Bot | None = None
         try:
+            bot = Bot(self, self_id)
             await websocket.accept()
             self.connections[self_id] = websocket
             self.bot_connect(bot)
         except Exception as e:
             self.connections.pop(self_id, None)
+            if bot is not None:
+                self._cleanup_bot(bot)
             with contextlib.suppress(Exception):
                 await websocket.close(1008, "Bot connection setup failed")
             log("ERROR", f"Failed to set up WebSocket for bot {escape_tag(self_id)}", e)
@@ -267,6 +292,7 @@ class Adapter(BaseAdapter):
         finally:
             self._connecting.discard(self_id)
 
+        assert bot is not None
         log("INFO", f"<y>Bot {escape_tag(self_id)}</y> connected")
 
         try:
@@ -274,7 +300,7 @@ class Adapter(BaseAdapter):
                 data = await websocket.receive()
                 try:
                     json_data = json.loads(data)
-                except json.JSONDecodeError as e:
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
                     log("WARNING", f"Ignoring invalid JSON from {escape_tag(self_id)}: {e}")
                     continue
                 if event := self.json_to_event(json_data, self_id):

@@ -31,7 +31,6 @@ async def test_result_store_fetch_timeout_cleans_future():
     with pytest.raises(asyncio.TimeoutError):
         await store.fetch("Server", seq, 0.01)
 
-    store.discard("Server", seq)
     assert ("Server", seq) not in store._futures
 
 

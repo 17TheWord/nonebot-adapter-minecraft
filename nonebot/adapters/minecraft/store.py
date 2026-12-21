@@ -34,4 +34,7 @@ class ResultStore:
 
     async def fetch(self, bot_id: str, seq: int, timeout: float | None) -> dict[str, Any]:
         future = self._futures[(bot_id, seq)]
-        return await asyncio.wait_for(future, timeout)
+        try:
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self.discard(bot_id, seq)
